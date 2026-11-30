@@ -27,7 +27,7 @@ The workflow runs daily at 08:00 UTC and will automatically pick up new upstream
 
 ## How it works
 
-1. **Sync job**: Sparse-checks out only the `MCPForUnity/` subfolder from the upstream repo, reads the version from `package.json`, and if that version hasn't been released yet creates a new GitHub Release with a properly structured `.zip`.
+1. **Sync job**: Takes every upstream stable release from 10.2.0 on (built from its tag) and every new upstream beta (built from the commit that set the version), zips the `MCPForUnity/` folder and creates a GitHub Release. Betas are prerelease versions, so VCC/ALCOM only show them with prerelease packages turned on.
 2. **Publish job**: Fetches all releases from this repo, downloads each zip, reads the `package.json` inside, computes a SHA256, and assembles a VPM-compatible `index.json` — then deploys it to GitHub Pages.
 3. **Deploy job**: Publishes the `Website/` folder (index.json + landing page) via GitHub Pages.
 

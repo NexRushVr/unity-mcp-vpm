@@ -8,6 +8,10 @@ on:
     - cron: "0 8 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: vpm-listing
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pages: write
@@ -16,74 +20,81 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.pkg.outputs.version }}
-      changed: ${{ steps.check.outputs.changed }}
 
     steps:
-      - name: Checkout this repo
-        uses: actions/checkout@v4
-
-      - name: Sparse-checkout unity-mcp (MCPForUnity only)
-        run: |
-          git clone --no-checkout --depth 1 \
-            https://github.com/CoplayDev/unity-mcp.git unity-mcp-src
-          cd unity-mcp-src
-          git sparse-checkout init --cone
-          git sparse-checkout set MCPForUnity
-          DEFAULT_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD | sed 's@^origin/@@')"
-          git checkout "$DEFAULT_BRANCH"
-
-      - name: Read package version
-        id: pkg
-        run: |
-          VERSION=$(jq -r '.version' unity-mcp-src/MCPForUnity/package.json)
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Detected version: $VERSION"
-
-      - name: Check if this version is already released
-        id: check
-        run: |
-          VERSION="${{ steps.pkg.outputs.version }}"
-          TAG="v${VERSION}"
-          if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Version $VERSION already published — skipping."
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "New version $VERSION found — publishing."
-          fi
+      - name: Publish new upstream versions as releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build zip package 
-        if: steps.check.outputs.changed == 'true'
+          REPO: ${{ github.repository }}
+          UPSTREAM: CoplayDev/unity-mcp
+          # Older stable versions are left out on purpose: they cut commands at 30 s and re-send them.
+          MIN_STABLE: "10.2.0"
+          # Betas up to this one were published by the earlier version of this workflow.
+          BETA_FLOOR: "10.3.1-beta.11"
         run: |
-          VERSION="${{ steps.pkg.outputs.version }}"
-          ZIP_NAME="com.coplaydev.unity-mcp-${VERSION}.zip"
-          cd unity-mcp-src/MCPForUnity
-          zip -r "../../${ZIP_NAME}" .
-          cd ../..
-          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          set -euo pipefail
+          git clone --quiet --filter=blob:none --no-checkout "https://github.com/${UPSTREAM}.git" src
 
-      - name: Create GitHub Release with zip
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          VERSION="${{ steps.pkg.outputs.version }}"
-          TAG="v${VERSION}"
-          gh release create "$TAG" \
-            "${{ env.ZIP_NAME }}" \
-            --repo "${{ github.repository }}" \
-            --title "MCP for Unity v${VERSION}" \
-            --notes "Auto-synced from [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) v${VERSION}."
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # at_least A B  -> true when version A >= version B
+          at_least() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+
+          # Releases we already have, as "tag<TAB>number of zips". Fails loudly if the API call fails.
+          gh api "repos/${REPO}/releases" --paginate \
+            --jq '.[] | [.tag_name, ([.assets[] | select(.name | endswith(".zip"))] | length)] | @tsv' > have.tsv
+
+          # publish VERSION COMMIT FLAG
+          publish() {
+            local version="$1" commit="$2" flag="$3" tag="v$1" zip pkg zips
+            zips="$(awk -F'\t' -v t="$tag" '$1 == t {print $2}' have.tsv)"
+            if [ -n "$zips" ] && [ "$zips" -gt 0 ]; then
+              echo "$version already published"
+              return 0
+            fi
+            pkg="$(git -C src show "${commit}:MCPForUnity/package.json" | jq -r .version)"
+            if [ "$pkg" != "$version" ]; then
+              echo "::error::package.json says $pkg, expected $version"
+              exit 1
+            fi
+            zip="${PWD}/com.coplaydev.unity-mcp-${version}.zip"
+            git -C src archive --format=zip -o "$zip" "${commit}:MCPForUnity"
+            unzip -tq "$zip"
+            if [ -z "$zips" ]; then
+              gh release create "$tag" "$zip" --repo "$REPO" "$flag" \
+                --title "MCP for Unity v${version}" \
+                --notes "Auto-synced from [${UPSTREAM}](https://github.com/${UPSTREAM}) v${version} (${commit})."
+            else
+              gh release upload "$tag" "$zip" --repo "$REPO"
+            fi
+          }
+
+          # Stable: every upstream release from MIN_STABLE on, built from its tag.
+          stable="$(gh api "repos/${UPSTREAM}/releases" --paginate \
+            --jq '.[] | select((.prerelease or .draft) | not) | .tag_name' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V)"
+          newest="$(tail -1 <<< "$stable")"
+          for v in $stable; do
+            at_least "$v" "$MIN_STABLE" || continue
+            flag="--latest=false"
+            if [ "$v" = "$newest" ]; then flag="--latest"; fi
+            commit="$(git -C src rev-parse "refs/tags/v${v}^{commit}")"
+            publish "$v" "$commit" "$flag"
+          done
+
+          # Betas (prerelease): upstream does not tag them, so walk the commits that set the version.
+          # Doing this per commit also catches betas that came and went between two daily runs.
+          commits="$(git -C src log --reverse --format=%H -n 30 origin/beta -- MCPForUnity/package.json)"
+          for c in $commits; do
+            v="$(git -C src show "${c}:MCPForUnity/package.json" | jq -r .version)"
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] || continue
+            if [ "$v" = "$BETA_FLOOR" ]; then continue; fi
+            at_least "$v" "$BETA_FLOOR" || continue
+            publish "$v" "$c" --prerelease
+          done
 
   publish:
     needs: sync
     runs-on: ubuntu-latest
-    # Run if we just pushed a new release OR on any push to main (to rebuild index)
-    if: always()
+    # Only runs when sync succeeded. On failure the last good listing stays online.
 
     steps:
       - name: Checkout this repo
@@ -94,6 +105,7 @@ jobs:
 
       - name: Build index.json from all releases
         run: |
+          set -euo pipefail
           REPO="${{ github.repository }}"
           REPO_OWNER="${{ github.repository_owner }}"
           REPO_NAME="${{ github.event.repository.name }}"
@@ -115,17 +127,17 @@ jobs:
               | head -1)
 
             if [ -z "$ZIP_URL" ]; then
-              continue
+              echo "::error::release $TAG has no zip"
+              exit 1
             fi
 
             # Download and extract package.json from the zip to get full manifest
             TMP_DIR=$(mktemp -d)
-            curl -sL "$ZIP_URL" -o "$TMP_DIR/pkg.zip"
-            unzip -q "$TMP_DIR/pkg.zip" "package.json" -d "$TMP_DIR" 2>/dev/null || true
-
-            if [ ! -f "$TMP_DIR/package.json" ]; then
-              rm -rf "$TMP_DIR"
-              continue
+            curl -fsSL --retry 3 "$ZIP_URL" -o "$TMP_DIR/pkg.zip"
+            unzip -q "$TMP_DIR/pkg.zip" "package.json" -d "$TMP_DIR"
+            if [ "$(jq -r .version "$TMP_DIR/package.json")" != "$VERSION" ]; then
+              echo "::error::zip of $TAG holds another version"
+              exit 1
             fi
 
             MANIFEST=$(cat "$TMP_DIR/package.json")
@@ -146,7 +158,15 @@ jobs:
               '.[$pkg].versions[$ver] = $manifest')
 
             rm -rf "$TMP_DIR"
-          done < <(echo "$RELEASES" | jq -c '.[]')
+          done < <(echo "$RELEASES" | jq -c '.[] | select(.draft | not)')
+
+          # Never deploy a listing without a stable version: VCC/ALCOM hide prereleases by default.
+          STABLE_COUNT=$(echo "$PACKAGES_JSON" | jq '[.[].versions | keys[] | select(contains("-") | not)] | length')
+          echo "Stable versions in listing: $STABLE_COUNT"
+          if [ "$STABLE_COUNT" -eq 0 ]; then
+            echo "::error::no stable version in listing"
+            exit 1
+          fi
 
           # Write final index.json
           jq -n \
