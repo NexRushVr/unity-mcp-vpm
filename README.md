@@ -1,5 +1,7 @@
 # unity-mcp-vpm
 
+> **AI-assisted:** built with help from AI coding tools.
+
 Unofficial **VPM repository mirror** of [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp), auto-synced daily so you can install it via [VCC](https://vcc.docs.vrchat.com/) or [ALCOM](https://github.com/anatawa12/AvatarOptimizer).
 
 ---
